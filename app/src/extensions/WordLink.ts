@@ -6,12 +6,16 @@ export interface WordHighlightMeta {
   activeWordId?: string | null;
   hoveredWordId?: string | null;
   searchQuery?: string;
+  uncertainIds?: Set<string>;
+  insertedIds?: Set<string>;
 }
 
 export interface WordHighlightState {
   activeWordId: string | null;
   hoveredWordId: string | null;
   searchQuery: string;
+  uncertainIds: Set<string>;
+  insertedIds: Set<string>;
 }
 
 export const wordHighlightPluginKey = new PluginKey<WordHighlightState>('wordHighlight');
@@ -48,7 +52,13 @@ export const WordLink = Mark.create({
       new Plugin<WordHighlightState>({
         key: wordHighlightPluginKey,
         state: {
-          init: () => ({ activeWordId: null, hoveredWordId: null, searchQuery: '' }),
+          init: () => ({
+            activeWordId: null,
+            hoveredWordId: null,
+            searchQuery: '',
+            uncertainIds: new Set<string>(),
+            insertedIds: new Set<string>(),
+          }),
           apply(tr, prev) {
             const meta = tr.getMeta(wordHighlightPluginKey) as WordHighlightMeta | undefined;
             if (!meta) return prev;
@@ -56,6 +66,8 @@ export const WordLink = Mark.create({
               activeWordId: meta.activeWordId !== undefined ? meta.activeWordId : prev.activeWordId,
               hoveredWordId: meta.hoveredWordId !== undefined ? meta.hoveredWordId : prev.hoveredWordId,
               searchQuery: meta.searchQuery !== undefined ? meta.searchQuery : prev.searchQuery,
+              uncertainIds: meta.uncertainIds !== undefined ? meta.uncertainIds : prev.uncertainIds,
+              insertedIds: meta.insertedIds !== undefined ? meta.insertedIds : prev.insertedIds,
             };
           },
         },
@@ -64,7 +76,7 @@ export const WordLink = Mark.create({
             const pluginState = wordHighlightPluginKey.getState(state);
             if (!pluginState) return DecorationSet.empty;
 
-            const { activeWordId, hoveredWordId, searchQuery } = pluginState;
+            const { activeWordId, hoveredWordId, searchQuery, uncertainIds, insertedIds } = pluginState;
             const decorations: Decoration[] = [];
             const q = searchQuery.trim().toLowerCase();
 
@@ -74,18 +86,22 @@ export const WordLink = Mark.create({
               const wl = node.marks.find((m) => m.type.name === 'wordLink');
               const wid = wl?.attrs?.wordId as string | undefined;
 
-              if (wid && wid === activeWordId) {
-                decorations.push(
-                  Decoration.inline(pos, pos + node.nodeSize, {
-                    class: 'word-link--active',
-                  })
-                );
-              } else if (wid && wid === hoveredWordId) {
-                decorations.push(
-                  Decoration.inline(pos, pos + node.nodeSize, {
-                    class: 'word-link--hover',
-                  })
-                );
+              if (wid) {
+                const classes: string[] = [];
+                if (uncertainIds.has(wid)) classes.push('word-link--uncertain');
+                if (insertedIds.has(wid)) classes.push('word-link--inserted');
+                if (wid === activeWordId) {
+                  classes.push('word-link--active');
+                } else if (wid === hoveredWordId) {
+                  classes.push('word-link--hover');
+                }
+                if (classes.length > 0) {
+                  decorations.push(
+                    Decoration.inline(pos, pos + node.nodeSize, {
+                      class: classes.join(' '),
+                    })
+                  );
+                }
               }
 
               if (q.length >= 2) {

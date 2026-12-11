@@ -7,6 +7,8 @@ export interface WordItem {
   text: string;
   line: number;
   bbox: BBox;
+  uncertain?: boolean;
+  inserted?: boolean;
 }
 
 export interface PageData {

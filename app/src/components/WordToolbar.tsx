@@ -1,12 +1,15 @@
 import React, { useState, useRef, useEffect } from 'react';
 import type { Editor } from '@tiptap/react';
 import {
+  AlertTriangle,
   AlignCenter,
   AlignJustify,
   AlignLeft,
   AlignRight,
   Bold,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Eraser,
   FileText,
@@ -34,6 +37,8 @@ interface WordToolbarProps {
   onSearchChange: (q: string) => void;
   hasTextSelection: boolean;
   isDrawingNewBox: boolean;
+  uncertainCount: number;
+  onJumpUncertain: (dir: 1 | -1) => void;
   onStartLinkSelection: () => void;
   onExportCurrentDocx: () => void;
   onExportAllDocx: () => void;
@@ -77,6 +82,8 @@ export const WordToolbar: React.FC<WordToolbarProps> = ({
   onSearchChange,
   hasTextSelection,
   isDrawingNewBox,
+  uncertainCount,
+  onJumpUncertain,
   onStartLinkSelection,
   onExportCurrentDocx,
   onExportAllDocx,
@@ -410,6 +417,35 @@ export const WordToolbar: React.FC<WordToolbarProps> = ({
           <Link2 size={14} />
           <span>Poveži s sliko</span>
         </button>
+
+        {uncertainCount > 0 && (
+          <div className="uncertain-nav" title="Skoči na naslednjo/prejšnjo negotovo besedo za pregled">
+            <button
+              type="button"
+              className="uncertain-nav__step"
+              onClick={() => onJumpUncertain(-1)}
+              title="Prejšnja negotova beseda"
+            >
+              <ChevronLeft size={13} />
+            </button>
+            <button
+              type="button"
+              className="uncertain-nav__main"
+              onClick={() => onJumpUncertain(1)}
+            >
+              <AlertTriangle size={13} />
+              <span>{uncertainCount} negotovih</span>
+            </button>
+            <button
+              type="button"
+              className="uncertain-nav__step"
+              onClick={() => onJumpUncertain(1)}
+              title="Naslednja negotova beseda"
+            >
+              <ChevronRight size={13} />
+            </button>
+          </div>
+        )}
 
         <div className="ribbon-spacer" />
 

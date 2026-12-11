@@ -10,37 +10,39 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { BBox, OverlayMode, WordItem } from '../types';
+import type { BBox, OverlayMode, PageData, WordItem } from '../types';
 
 interface ImagePaneProps {
-  imageSrc: string;
-  imageWidth: number;
-  imageHeight: number;
-  sourceFile: string;
-  words: WordItem[];
-  liveWordTexts: Record<string, string>;
+  pages: PageData[];
+  wordsByPage: Record<string, WordItem[]>;
+  liveWordTextsByPage: Record<string, Record<string, string>>;
   activeWordId: string | null;
   hoveredWordId: string | null;
-  selectionSource: 'image' | 'editor' | null;
+  selectionSource: 'image' | 'editor' | 'jump' | null;
   isDrawingNewBox: boolean;
-  onSelectWord: (wordId: string) => void;
+  drawingTargetPageId: string | null;
+  scrollContainerRef: React.RefObject<HTMLDivElement>;
+  pageElRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
+  onScroll?: () => void;
+  onSelectWord: (pageId: string, wordId: string) => void;
   onHoverWord: (wordId: string | null) => void;
-  onUpdateWordBBox: (wordId: string, bbox: BBox) => void;
-  onFinishDrawNewBox: (bbox: BBox) => void;
+  onUpdateWordBBox: (pageId: string, wordId: string, bbox: BBox) => void;
+  onFinishDrawNewBox: (pageId: string, bbox: BBox) => void;
   onCancelDrawNewBox: () => void;
 }
 
 type DragMode =
-  | { type: 'move'; wordId: string; startX: number; startY: number; orig: BBox }
+  | { type: 'move'; pageId: string; wordId: string; startX: number; startY: number; orig: BBox }
   | {
       type: 'resize';
+      pageId: string;
       wordId: string;
       corner: 'nw' | 'ne' | 'sw' | 'se';
       startX: number;
       startY: number;
       orig: BBox;
     }
-  | { type: 'draw'; startX: number; startY: number; current: BBox }
+  | { type: 'draw'; pageId: string; startX: number; startY: number; current: BBox }
   | { type: 'pan'; startClientX: number; startClientY: number; scrollLeft: number; scrollTop: number };
 
 function clamp(v: number, min: number, max: number) {
@@ -48,24 +50,24 @@ function clamp(v: number, min: number, max: number) {
 }
 
 export const ImagePane: React.FC<ImagePaneProps> = ({
-  imageSrc,
-  imageWidth,
-  imageHeight,
-  sourceFile,
-  words,
-  liveWordTexts,
+  pages,
+  wordsByPage,
+  liveWordTextsByPage,
   activeWordId,
   hoveredWordId,
   selectionSource,
   isDrawingNewBox,
+  drawingTargetPageId,
+  scrollContainerRef,
+  pageElRefs,
+  onScroll,
   onSelectWord,
   onHoverWord,
   onUpdateWordBBox,
   onFinishDrawNewBox,
   onCancelDrawNewBox,
 }) => {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
+  const stageRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const [zoom, setZoom] = useState<number>(1);
   const [fitMode, setFitMode] = useState<'width' | 'manual'>('width');
@@ -74,11 +76,12 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
   const [autoCenter, setAutoCenter] = useState<boolean>(true);
   const [containerWidth, setContainerWidth] = useState<number>(640);
   const [drag, setDrag] = useState<DragMode | null>(null);
-  const [previewBBox, setPreviewBBox] = useState<{ wordId: string; bbox: BBox } | null>(null);
+  const [previewBBox, setPreviewBBox] = useState<{ pageId: string; wordId: string; bbox: BBox } | null>(
+    null
+  );
 
-  // Measure scroll viewport width so fit-to-width stays razor sharp on split-pane drag
   useEffect(() => {
-    const el = scrollRef.current;
+    const el = scrollContainerRef.current;
     if (!el) return;
     const obs = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -87,39 +90,58 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, []);
+  }, [scrollContainerRef]);
 
-  const aspect = imageHeight / Math.max(1, imageWidth);
   const renderWidth = useMemo(() => {
-    const base = containerWidth;
-    return Math.round(fitMode === 'width' ? base : base * zoom);
+    return Math.round(fitMode === 'width' ? containerWidth : containerWidth * zoom);
   }, [containerWidth, fitMode, zoom]);
-  const renderHeight = Math.round(renderWidth * aspect);
 
-  // Auto-scroll manuscript smoothly to center the active word whenever triggered from the editor
+  const totalWordCount = useMemo(
+    () => pages.reduce((acc, p) => acc + (wordsByPage[p.id]?.length ?? p.words.length), 0),
+    [pages, wordsByPage]
+  );
+
+  // Locate active word across all displayed pages
+  const activeWordInfo = useMemo(() => {
+    if (!activeWordId) return null;
+    for (const p of pages) {
+      const list = wordsByPage[p.id] ?? p.words;
+      const found = list.find((w) => w.id === activeWordId);
+      if (found) {
+        const liveText = liveWordTextsByPage[p.id]?.[found.id] ?? found.text;
+        return { page: p, word: found, liveText };
+      }
+    }
+    return null;
+  }, [activeWordId, pages, wordsByPage, liveWordTextsByPage]);
+
+  // Auto-scroll manuscript smoothly to center the active word whenever triggered from the editor or review jump
   useEffect(() => {
     if (!activeWordId || !autoCenter) return;
-    if (selectionSource !== 'editor') return;
-    const scroller = scrollRef.current;
+    if (selectionSource !== 'editor' && selectionSource !== 'jump') return;
+    const scroller = scrollContainerRef.current;
     if (!scroller) return;
-    const word = words.find((w) => w.id === activeWordId);
-    if (!word) return;
 
-    const [bx, by, bw, bh] = word.bbox;
-    const wordCenterX = (bx + bw / 2) * renderWidth + 20;
-    const wordCenterY = (by + bh / 2) * renderHeight + 20;
+    const boxEl = scroller.querySelector(
+      `[data-box-word-id="${CSS.escape(activeWordId)}"]`
+    ) as HTMLElement | null;
+    if (!boxEl) return;
 
-    const targetLeft = Math.max(0, wordCenterX - scroller.clientWidth / 2);
-    const targetTop = Math.max(0, wordCenterY - scroller.clientHeight / 2);
+    const scrollerRect = scroller.getBoundingClientRect();
+    const boxRect = boxEl.getBoundingClientRect();
+
+    const targetLeft =
+      scroller.scrollLeft + (boxRect.left - scrollerRect.left) + boxRect.width / 2 - scroller.clientWidth / 2;
+    const targetTop =
+      scroller.scrollTop + (boxRect.top - scrollerRect.top) + boxRect.height / 2 - scroller.clientHeight / 2;
 
     scroller.scrollTo({
-      left: targetLeft,
-      top: targetTop,
+      left: Math.max(0, targetLeft),
+      top: Math.max(0, targetTop),
       behavior: 'smooth',
     });
-  }, [activeWordId, selectionSource, autoCenter, words, renderWidth, renderHeight]);
+  }, [activeWordId, selectionSource, autoCenter, scrollContainerRef, renderWidth]);
 
-  // Ctrl + wheel smooth zoom
   const handleWheel = useCallback((e: React.WheelEvent) => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
@@ -127,8 +149,8 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     setZoom((z) => clamp(Number((z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2)), 0.55, 3.2));
   }, []);
 
-  const getNormalizedCoords = (clientX: number, clientY: number) => {
-    const stage = stageRef.current;
+  const getNormalizedCoords = (pageId: string, clientX: number, clientY: number) => {
+    const stage = stageRefs.current[pageId];
     if (!stage) return { nx: 0, ny: 0 };
     const rect = stage.getBoundingClientRect();
     return {
@@ -137,32 +159,26 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     };
   };
 
-  // Global mouse move / up while dragging a box, drawing a box, or panning
   useEffect(() => {
     if (!drag) return;
 
     const onMove = (e: MouseEvent) => {
       if (drag.type === 'pan') {
-        const scroller = scrollRef.current;
+        const scroller = scrollContainerRef.current;
         if (!scroller) return;
         scroller.scrollLeft = drag.scrollLeft - (e.clientX - drag.startClientX);
         scroller.scrollTop = drag.scrollTop - (e.clientY - drag.startClientY);
         return;
       }
 
-      const { nx, ny } = getNormalizedCoords(e.clientX, e.clientY);
+      const { nx, ny } = getNormalizedCoords(drag.pageId, e.clientX, e.clientY);
 
       if (drag.type === 'move') {
         const dx = nx - drag.startX;
         const dy = ny - drag.startY;
         const [ox, oy, ow, oh] = drag.orig;
-        const next: BBox = [
-          clamp(ox + dx, 0, 1 - ow),
-          clamp(oy + dy, 0, 1 - oh),
-          ow,
-          oh,
-        ];
-        setPreviewBBox({ wordId: drag.wordId, bbox: next });
+        const next: BBox = [clamp(ox + dx, 0, 1 - ow), clamp(oy + dy, 0, 1 - oh), ow, oh];
+        setPreviewBBox({ pageId: drag.pageId, wordId: drag.wordId, bbox: next });
       } else if (drag.type === 'resize') {
         const [ox, oy, ow, oh] = drag.orig;
         let x0 = ox;
@@ -176,7 +192,7 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
         if (drag.corner.includes('s')) y1 = clamp(ny, y0 + 0.008, 1);
 
         const next: BBox = [x0, y0, x1 - x0, y1 - y0];
-        setPreviewBBox({ wordId: drag.wordId, bbox: next });
+        setPreviewBBox({ pageId: drag.pageId, wordId: drag.wordId, bbox: next });
       } else if (drag.type === 'draw') {
         const x0 = Math.min(drag.startX, nx);
         const y0 = Math.min(drag.startY, ny);
@@ -192,13 +208,13 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     const onUp = () => {
       if (drag.type === 'move' || drag.type === 'resize') {
         if (previewBBox) {
-          onUpdateWordBBox(previewBBox.wordId, previewBBox.bbox);
+          onUpdateWordBBox(previewBBox.pageId, previewBBox.wordId, previewBBox.bbox);
         }
         setPreviewBBox(null);
       } else if (drag.type === 'draw') {
         const [, , w, h] = drag.current;
         if (w > 0.012 && h > 0.008) {
-          onFinishDrawNewBox(drag.current);
+          onFinishDrawNewBox(drag.pageId, drag.current);
         } else {
           onCancelDrawNewBox();
         }
@@ -212,19 +228,19 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [drag, previewBBox, onUpdateWordBBox, onFinishDrawNewBox, onCancelDrawNewBox]);
+  }, [drag, previewBBox, scrollContainerRef, onUpdateWordBBox, onFinishDrawNewBox, onCancelDrawNewBox]);
 
-  const handleStageMouseDown = (e: React.MouseEvent) => {
+  const handleStageMouseDown = (pageId: string, e: React.MouseEvent) => {
     if (isDrawingNewBox) {
+      if (drawingTargetPageId && drawingTargetPageId !== pageId) return;
       e.preventDefault();
-      const { nx, ny } = getNormalizedCoords(e.clientX, e.clientY);
-      setDrag({ type: 'draw', startX: nx, startY: ny, current: [nx, ny, 0.001, 0.001] });
+      const { nx, ny } = getNormalizedCoords(pageId, e.clientX, e.clientY);
+      setDrag({ type: 'draw', pageId, startX: nx, startY: ny, current: [nx, ny, 0.001, 0.001] });
       return;
     }
 
-    // Middle-click or drag on empty canvas pans when zoomed
-    if (e.button === 1 || (e.button === 0 && e.target === stageRef.current)) {
-      const scroller = scrollRef.current;
+    if (e.button === 1 || (e.button === 0 && e.target === stageRefs.current[pageId])) {
+      const scroller = scrollContainerRef.current;
       if (!scroller) return;
       setDrag({
         type: 'pan',
@@ -251,20 +267,15 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
     setZoom(1);
   };
 
-  const activeWord = useMemo(
-    () => words.find((w) => w.id === activeWordId) ?? null,
-    [words, activeWordId]
-  );
-
   return (
-    <section className="image-pane" aria-label="Slika rokopisa">
-      {/* Top Floating Control Bar */}
+    <section className="image-pane" aria-label="Slike rokopisa">
+      {/* Top Control Bar */}
       <div className="pane-toolbar pane-toolbar--dark">
         <div className="toolbar-group">
-          <span className="pane-badge" title="Izvorna datoteka">
-            {sourceFile}
+          <span className="pane-badge">
+            {pages.length === 1 ? pages[0].sourceFile : `${pages.length} strani`}
           </span>
-          <span className="pane-meta">{words.length} povezanih besed</span>
+          <span className="pane-meta">{totalWordCount} povezanih besed</span>
         </div>
 
         <div className="toolbar-group">
@@ -321,7 +332,9 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
           >
             <ZoomOut size={15} />
           </button>
-          <span className="zoom-readout">{fitMode === 'width' ? 'Fit' : `${Math.round(zoom * 100)}%`}</span>
+          <span className="zoom-readout">
+            {fitMode === 'width' ? 'Fit' : `${Math.round(zoom * 100)}%`}
+          </span>
           <button
             type="button"
             className="icon-btn icon-btn--dark"
@@ -353,152 +366,199 @@ export const ImagePane: React.FC<ImagePaneProps> = ({
         </div>
       )}
 
-      {/* Scrollable Manuscript Canvas */}
+      {/* Scrollable Stacked Manuscript Canvas */}
       <div
-        ref={scrollRef}
+        ref={scrollContainerRef}
         className={`image-scroll-area ${isDrawingNewBox ? 'is-drawing' : ''}`}
         onWheel={handleWheel}
+        onScroll={onScroll}
       >
-        <div
-          ref={stageRef}
-          className="manuscript-stage"
-          style={{ width: renderWidth, height: renderHeight }}
-          onMouseDown={handleStageMouseDown}
-        >
-          <img
-            src={imageSrc}
-            alt={`Rokopis — ${sourceFile}`}
-            className="manuscript-img"
-            draggable={false}
-          />
+        <div className="manuscript-stack">
+          {pages.map((page) => {
+            const words = wordsByPage[page.id] ?? page.words;
+            const liveTexts = liveWordTextsByPage[page.id] ?? {};
+            const renderHeight = Math.round(renderWidth * (page.height / Math.max(1, page.width)));
 
-          {/* Word Bounding Boxes Overlay */}
-          <div className="word-boxes-layer">
-            {words.map((w) => {
-              const isActive = w.id === activeWordId;
-              const isHovered = w.id === hoveredWordId;
-              const bbox =
-                previewBBox && previewBBox.wordId === w.id ? previewBBox.bbox : w.bbox;
-              const [bx, by, bw, bh] = bbox;
-              const liveText = liveWordTexts[w.id] ?? w.text;
-
-              const cls = [
-                'word-box',
-                overlayMode === 'all' ? 'word-box--visible' : '',
-                overlayMode === 'hover' ? 'word-box--hoverable' : '',
-                isHovered && !isActive ? 'word-box--hover' : '',
-                isActive ? 'word-box--active' : '',
-                editBoxes && isActive ? 'word-box--editable' : '',
-              ]
-                .filter(Boolean)
-                .join(' ');
-
-              return (
-                <div
-                  key={w.id}
-                  data-box-word-id={w.id}
-                  className={cls}
-                  style={{
-                    left: `${bx * 100}%`,
-                    top: `${by * 100}%`,
-                    width: `${bw * 100}%`,
-                    height: `${bh * 100}%`,
-                  }}
-                  title={`${liveText} (vrstica ${w.line})`}
-                  onMouseEnter={() => {
-                    if (!drag) onHoverWord(w.id);
-                  }}
-                  onMouseLeave={() => {
-                    if (!drag && hoveredWordId === w.id) onHoverWord(null);
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isDrawingNewBox) return;
-                    onSelectWord(w.id);
-                  }}
-                  onMouseDown={(e) => {
-                    if (isDrawingNewBox) return;
-                    if (editBoxes && isActive && e.button === 0) {
-                      e.stopPropagation();
-                      e.preventDefault();
-                      const { nx, ny } = getNormalizedCoords(e.clientX, e.clientY);
-                      setDrag({
-                        type: 'move',
-                        wordId: w.id,
-                        startX: nx,
-                        startY: ny,
-                        orig: w.bbox,
-                      });
-                    }
-                  }}
-                >
-                  {/* Floating word pill above active box */}
-                  {isActive && (
-                    <span
-                      className={`word-box__label ${by < 0.06 ? 'word-box__label--below' : ''}`}
-                    >
-                      {liveText}
-                    </span>
-                  )}
-
-                  {/* Corner resize handles in Edit Box mode */}
-                  {editBoxes && isActive && (
-                    <>
-                      {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
-                        <span
-                          key={corner}
-                          className={`word-box__handle word-box__handle--${corner}`}
-                          onMouseDown={(e) => {
-                            e.stopPropagation();
-                            e.preventDefault();
-                            const { nx, ny } = getNormalizedCoords(e.clientX, e.clientY);
-                            setDrag({
-                              type: 'resize',
-                              wordId: w.id,
-                              corner,
-                              startX: nx,
-                              startY: ny,
-                              orig: w.bbox,
-                            });
-                          }}
-                        />
-                      ))}
-                    </>
-                  )}
-                </div>
-              );
-            })}
-
-            {/* Live drawing box preview */}
-            {drag?.type === 'draw' && (
+            return (
               <div
-                className="word-box word-box--drawing"
-                style={{
-                  left: `${drag.current[0] * 100}%`,
-                  top: `${drag.current[1] * 100}%`,
-                  width: `${drag.current[2] * 100}%`,
-                  height: `${drag.current[3] * 100}%`,
+                key={page.id}
+                ref={(el) => {
+                  pageElRefs.current[page.id] = el;
                 }}
-              />
-            )}
-          </div>
+                data-page-id={page.id}
+                className="manuscript-page-block"
+              >
+                {pages.length > 1 && (
+                  <div className="manuscript-page-label">
+                    <span className="manuscript-page-label__num">Stran {page.pageNumber}</span>
+                    <span className="manuscript-page-label__file">{page.sourceFile}</span>
+                    <span className="manuscript-page-label__meta">{words.length} besed</span>
+                  </div>
+                )}
+
+                <div
+                  ref={(el) => {
+                    stageRefs.current[page.id] = el;
+                  }}
+                  className="manuscript-stage"
+                  style={{ width: renderWidth, height: renderHeight }}
+                  onMouseDown={(e) => handleStageMouseDown(page.id, e)}
+                >
+                  <img
+                    src={page.image}
+                    alt={`Rokopis — ${page.sourceFile}`}
+                    className="manuscript-img"
+                    draggable={false}
+                    loading={page.pageNumber <= 2 ? 'eager' : 'lazy'}
+                  />
+
+                  <div className="word-boxes-layer">
+                    {words.map((w) => {
+                      const isActive = w.id === activeWordId;
+                      const isHovered = w.id === hoveredWordId;
+                      const bbox =
+                        previewBBox && previewBBox.wordId === w.id ? previewBBox.bbox : w.bbox;
+                      const [bx, by, bw, bh] = bbox;
+                      const liveText = liveTexts[w.id] ?? w.text;
+
+                      const cls = [
+                        'word-box',
+                        overlayMode === 'all' ? 'word-box--visible' : '',
+                        overlayMode === 'hover' ? 'word-box--hoverable' : '',
+                        w.uncertain ? 'word-box--uncertain' : '',
+                        w.inserted ? 'word-box--inserted' : '',
+                        isHovered && !isActive ? 'word-box--hover' : '',
+                        isActive ? 'word-box--active' : '',
+                        editBoxes && isActive ? 'word-box--editable' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
+
+                      const titleParts = [`${liveText} (str. ${page.pageNumber}, vr. ${w.line})`];
+                      if (w.uncertain) titleParts.push('negotova beseda — preveri');
+                      if (w.inserted) titleParts.push('vstavljena beseda');
+
+                      return (
+                        <div
+                          key={w.id}
+                          data-box-word-id={w.id}
+                          className={cls}
+                          style={{
+                            left: `${bx * 100}%`,
+                            top: `${by * 100}%`,
+                            width: `${bw * 100}%`,
+                            height: `${bh * 100}%`,
+                          }}
+                          title={titleParts.join(' · ')}
+                          onMouseEnter={() => {
+                            if (!drag) onHoverWord(w.id);
+                          }}
+                          onMouseLeave={() => {
+                            if (!drag && hoveredWordId === w.id) onHoverWord(null);
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isDrawingNewBox) return;
+                            onSelectWord(page.id, w.id);
+                          }}
+                          onMouseDown={(e) => {
+                            if (isDrawingNewBox) return;
+                            if (editBoxes && isActive && e.button === 0) {
+                              e.stopPropagation();
+                              e.preventDefault();
+                              const { nx, ny } = getNormalizedCoords(page.id, e.clientX, e.clientY);
+                              setDrag({
+                                type: 'move',
+                                pageId: page.id,
+                                wordId: w.id,
+                                startX: nx,
+                                startY: ny,
+                                orig: w.bbox,
+                              });
+                            }
+                          }}
+                        >
+                          {isActive && (
+                            <span
+                              className={`word-box__label ${by < 0.06 ? 'word-box__label--below' : ''} ${w.uncertain ? 'word-box__label--uncertain' : ''}`}
+                            >
+                              {w.inserted && <span className="word-box__tag">↳</span>}
+                              {w.uncertain && (
+                                <span className="word-box__tag word-box__tag--warn">?</span>
+                              )}
+                              {liveText}
+                            </span>
+                          )}
+
+                          {editBoxes && isActive && (
+                            <>
+                              {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
+                                <span
+                                  key={corner}
+                                  className={`word-box__handle word-box__handle--${corner}`}
+                                  onMouseDown={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    const { nx, ny } = getNormalizedCoords(
+                                      page.id,
+                                      e.clientX,
+                                      e.clientY
+                                    );
+                                    setDrag({
+                                      type: 'resize',
+                                      pageId: page.id,
+                                      wordId: w.id,
+                                      corner,
+                                      startX: nx,
+                                      startY: ny,
+                                      orig: w.bbox,
+                                    });
+                                  }}
+                                />
+                              ))}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {drag?.type === 'draw' && drag.pageId === page.id && (
+                      <div
+                        className="word-box word-box--drawing"
+                        style={{
+                          left: `${drag.current[0] * 100}%`,
+                          top: `${drag.current[1] * 100}%`,
+                          width: `${drag.current[2] * 100}%`,
+                          height: `${drag.current[3] * 100}%`,
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 
       {/* Bottom Image Info Bar */}
       <div className="pane-footer pane-footer--dark">
         <div className="pane-footer__left">
-          {activeWord ? (
+          {activeWordInfo ? (
             <>
-              <span className="status-dot status-dot--amber" />
+              <span
+                className={`status-dot ${activeWordInfo.word.uncertain ? 'status-dot--red' : 'status-dot--amber'}`}
+              />
               <span>
-                Označeno na sliki: <strong>{liveWordTexts[activeWord.id] ?? activeWord.text}</strong>{' '}
-                <span className="muted-inline">· vrstica {activeWord.line}</span>
+                Označeno na sliki: <strong>{activeWordInfo.liveText}</strong>{' '}
+                <span className="muted-inline">
+                  · str. {activeWordInfo.page.pageNumber}, vrstica {activeWordInfo.word.line}
+                </span>
               </span>
             </>
           ) : (
             <span className="muted-inline">
-              Klikni katero koli besedo na sliki ali v tekstu za sinhronizirano označevanje
+              Pomikaj se po straneh ali klikni katero koli besedo na sliki / v tekstu
             </span>
           )}
         </div>
